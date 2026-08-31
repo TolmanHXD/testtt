@@ -50,6 +50,8 @@ let page = null;
 let options = null; // { port, token, takePrompt, submitAnswer }
 let surveillanceTimer = null;
 let ticking = false;
+let relaunchCount = 0; // echecs consecutifs (anti crash-loop)
+let lastFailAt = 0;
 
 function log(message) {
   const stamp = new Date().toISOString().slice(11, 19);
@@ -58,6 +60,23 @@ function log(message) {
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+// Timeout des operations CDP : un renderer gele (RAM, Cloudflare, OOM) ne
+// doit JAMAIS bloquer la surveillance ni /bridge/screen pendant des
+// minutes (protocolTimeout puppeteer par defaut : 180s).
+const PAGE_OP_TIMEOUT_MS = 20000;
+const PROTOCOL_TIMEOUT_MS = 30000;
+const RELAUNCH_MAX = 5;
+const RELAUNCH_BACKOFF_MS = 60000;
+
+function withTimeout(promise, ms, label) {
+  return Promise.race([
+    promise,
+    new Promise((_, reject) =>
+      setTimeout(() => reject(new Error(`timeout ${label} (${ms}ms)`)), ms)
+    ),
+  ]);
 }
 
 function findChromium() {
@@ -101,7 +120,11 @@ function bootstrapSource() {
 
 async function injectClient() {
   if (!page || page.isClosed()) return;
-  await page.evaluate(bootstrapSource() + "\n" + clientSource());
+  await withTimeout(
+    page.evaluate(bootstrapSource() + "\n" + clientSource()),
+    PAGE_OP_TIMEOUT_MS,
+    "injection client"
+  );
   state.injections++;
 }
 
@@ -130,6 +153,19 @@ async function setSessionCookie(token) {
 async function openChatGpt() {
   page = (await browser.pages())[0] || (await browser.newPage());
   await page.setViewport({ width: 1280, height: 900 });
+  // UA realiste : le UA headless par defaut ("HeadlessChrome") est un
+  // signal de detection evident pour Cloudflare / ChatGPT.
+  await page.setUserAgent(
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) " +
+    "Chrome/131.0.0.0 Safari/537.36"
+  );
+  // Crash du renderer (OOM...) : on marque la page morte, la surveillance
+  // la rouvrira au prochain tick.
+  page.on("error", (error) => {
+    log("Renderer crash : " + (error.message || error));
+    page = null;
+    state.running = false;
+  });
 
   const sessionToken = process.env.CHATGPT_SESSION_TOKEN || "";
   if (sessionToken) {
@@ -161,9 +197,14 @@ async function openChatGpt() {
   await page.evaluateOnNewDocument(bootstrapSource());
 
   log("Ouverture de " + CHATGPT_URL + " ...");
-  await page.goto(CHATGPT_URL, { waitUntil: "domcontentloaded", timeout: 90000 });
+  await withTimeout(
+    page.goto(CHATGPT_URL, { waitUntil: "domcontentloaded", timeout: 60000 }),
+    PAGE_OP_TIMEOUT_MS + 10000,
+    "goto chatgpt"
+  );
   await sleep(3000); // laisse l'application SPA s'initialiser
   await injectClient();
+  if (!page) throw new Error("Renderer mort pendant l'ouverture de ChatGPT.");
   state.pageUrl = page.url();
   log("Page ChatGPT ouverte : " + state.pageUrl);
 }
@@ -178,14 +219,26 @@ async function launchAndOpen() {
   browser = await puppeteer.launch({
     executablePath: state.chromium,
     headless: true,
+    // protocolTimeout court : un renderer gele est detecte en 30s au lieu
+    // de 180s (defaut), puis le navigateur est tue et relance proprement.
+    protocolTimeout: PROTOCOL_TIMEOUT_MS,
     // Flags conteneur : pas de sandbox (on tourne en root), /dev/shm limite
-    // par Docker, et discretie face aux detections d'automatisation.
+    // par Docker, RAM reduite, et discretie face aux detections.
     args: [
       "--no-sandbox",
       "--disable-setuid-sandbox",
       "--disable-dev-shm-usage",
       "--disable-gpu",
       "--disable-blink-features=AutomationControlled",
+      "--disable-extensions",
+      "--disable-background-networking",
+      "--disable-background-timer-throttling",
+      "--disable-backgrounding-occluded-windows",
+      "--disable-renderer-backgrounding",
+      "--disable-notifications",
+      "--disable-translate",
+      "--mute-audio",
+      "--renderer-process-limit=2",
       "--window-size=1280,900",
     ],
     ignoreDefaultArgs: ["--enable-automation"],
@@ -193,6 +246,8 @@ async function launchAndOpen() {
   });
   browser.on("disconnected", () => {
     log("Chromium s'est deconnecte.");
+    browser = null;
+    page = null;
     state.running = false;
   });
   await openChatGpt();
@@ -202,40 +257,74 @@ async function launchAndOpen() {
   log("Pont heberge actif (Chromium : " + state.chromium + ").");
 }
 
+// Tue le navigateur courant (renderer gele, OOM, zombie) pour forcer un
+// relancement propre au prochain tick de surveillance.
+async function killBrowser(reason) {
+  log("Arret de Chromium : " + reason);
+  state.running = false;
+  state.lastError = reason;
+  const dying = browser;
+  browser = null;
+  page = null;
+  if (dying) {
+    try {
+      await withTimeout(dying.close(), 5000, "close");
+    } catch (error) {
+      try { dying.process().kill("SIGKILL"); } catch (killError) { /* deja mort */ }
+    }
+  }
+}
+
 // Surveillance continue : relance Chromium s'il meurt, rouvre l'onglet s'il
 // est ferme, re-injecte le client apres un rechargement de page, detecte la
-// page de login ChatGPT.
+// page de login ChatGPT, et TUE le navigateur si le renderer est gele.
 async function surveillanceTick() {
   if (!state.enabled || ticking) return;
   ticking = true;
   try {
+    // Backoff anti crash-loop : apres RELAUNCH_MAX echecs consecutifs, on
+    // attend RELAUNCH_BACKOFF_MS avant de retenter.
+    if (
+      relaunchCount >= RELAUNCH_MAX &&
+      Date.now() - lastFailAt < RELAUNCH_BACKOFF_MS
+    ) {
+      return;
+    }
     if (!browser || !browser.connected) {
       log("Chromium inactif : lancement...");
       await launchAndOpen();
-      return;
-    }
-    if (!page || page.isClosed()) {
+    } else if (!page || page.isClosed()) {
       log("Onglet ferme : reouverture de ChatGPT.");
       await openChatGpt();
-      return;
+    } else {
+      state.pageUrl = page.url();
+      state.needsLogin = /auth0?\.openai\.com|\/auth\/|\/login/i.test(state.pageUrl);
+      if (state.needsLogin) {
+        log("Page de login ChatGPT detectee : session absente/expiree " +
+            "(definir CHATGPT_SESSION_TOKEN ou monter un volume /data).");
+      }
+      const active = await withTimeout(
+        page.evaluate(() => Boolean(window.__SUPERCODE_BRIDGE_ACTIVE__)),
+        15000,
+        "ping pont"
+      );
+      if (!active) {
+        log("Pont absent de la page (navigation ?) : re-injection du client.");
+        await injectClient();
+      }
     }
-    state.pageUrl = page.url();
-    state.needsLogin = /auth0?\.openai\.com|\/auth\/|\/login/i.test(state.pageUrl);
-    if (state.needsLogin) {
-      log("Page de login ChatGPT detectee : session absente/expiree " +
-          "(definir CHATGPT_SESSION_TOKEN ou monter un volume /data).");
-    }
-    const active = await page.evaluate(() =>
-      Boolean(window.__SUPERCODE_BRIDGE_ACTIVE__)
-    );
-    if (!active) {
-      log("Pont absent de la page (navigation ?) : re-injection du client.");
-      await injectClient();
-    }
+    relaunchCount = 0; // cycle complet sans erreur
   } catch (error) {
     state.running = false;
     state.lastError = String(error.message || error);
     log("Surveillance : " + state.lastError);
+    // Renderer gele ou protocolTimeout : le navigateur est un zombie, on
+    // le tue pour le relancer proprement au prochain tick.
+    if (/timeout|protocol|Target closed|Session closed/i.test(state.lastError)) {
+      relaunchCount++;
+      lastFailAt = Date.now();
+      await killBrowser("renderer gele (" + state.lastError + ")");
+    }
   } finally {
     ticking = false;
   }
@@ -306,7 +395,12 @@ async function stop() {
 // Cloudflare, captcha...). Servie par /bridge/screen.
 async function screenshot() {
   if (!page || page.isClosed()) return null;
-  return page.screenshot({ type: "png" });
+  try {
+    return await withTimeout(page.screenshot({ type: "png" }), 15000, "screenshot");
+  } catch (error) {
+    log("Capture echouee : " + (error.message || error));
+    return null;
+  }
 }
 
 module.exports = { state, start, stop, screenshot };

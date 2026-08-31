@@ -323,6 +323,7 @@ const server = http.createServer(async (req, res) => {
       connected: bridgeConnected(),
       lastSeen: lastBridgeSeen,
       hosted: browser.state,
+      memoryMB: Math.round(process.memoryUsage().rss / 1048576),
     });
     return;
   }
