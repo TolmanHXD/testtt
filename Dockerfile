@@ -1,16 +1,17 @@
 # ---------------------------------------------------------------------------
-# SuperCode Railway - image avec Chromium heberge
-#
-# Base python:3.12-slim + paquet apt "chromium" + Node.js pour le serveur
-# API. Au demarrage, server.js lance Chromium (browser.js), ouvre
-# chatgpt.com et y injecte client.js : le pont est 100% heberge.
+# SuperCode Railway - image avec Chromium heberge et controle GUI (VNC)
 # ---------------------------------------------------------------------------
 FROM python:3.12-slim
 
-# Chromium (binaire : /usr/bin/chromium).
-RUN apt-get update && apt-get install -y chromium && rm -rf /var/lib/apt/lists/*
+# Chromium et outils GUI
+RUN apt-get update && apt-get install -y \
+    chromium \
+    xvfb \
+    x11vnc \
+    python3-websockify \
+    && rm -rf /var/lib/apt/lists/*
 
-# Node.js 20 pour le serveur API.
+# Node.js
 RUN apt-get update \
     && apt-get install -y --no-install-recommends curl ca-certificates \
     && curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
@@ -19,19 +20,24 @@ RUN apt-get update \
 
 WORKDIR /app
 
-# Dependances d'abord (cache Docker).
 COPY package.json package-lock.json* ./
 RUN npm install --omit=dev
 
-# Code applicatif.
 COPY . .
 
-# Volume optionnel /data : monte-le sur Railway pour garder la session
-# ChatGPT entre les redeploiements (profil Chromium persistant).
+# Scripts de démarrage GUI
+RUN echo '#!/bin/bash\n\
+Xvfb :99 -screen 0 1280x900x24 &\n\
+export DISPLAY=:99\n\
+x11vnc -display :99 -forever -shared -nopw &\n\
+websockify --web /usr/share/novnc 6080 localhost:5900 &\n\
+node server.js' > entrypoint.sh && chmod +x entrypoint.sh
+
 ENV NODE_ENV=production \
     HOSTED_BROWSER=1 \
     CHROMIUM_PATH=/usr/bin/chromium \
-    BROWSER_PROFILE_DIR=/data/supercode-profile
+    BROWSER_PROFILE_DIR=/data/supercode-profile \
+    DISPLAY=:99
 
-EXPOSE 3000
-CMD ["node", "server.js"]
+EXPOSE 3000 6080
+CMD ["./entrypoint.sh"]
