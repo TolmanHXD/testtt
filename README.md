@@ -1,6 +1,9 @@
 # SuperCode Railway
 
-API **OpenAI-compatible** hébergée sur Railway qui pilote ChatGPT via un **pont navigateur** : un script JS collé dans la console d'un onglet Chromium ouvert sur `chatgpt.com`. Plus besoin de Playwright ni de Chrome lancé localement — l'IP est la tienne (résidentielle), la session est déjà connectée.
+API **OpenAI-compatible** hébergée sur Railway qui pilote ChatGPT via un **pont navigateur**. Deux modes :
+
+- **Navigateur hébergé** (par défaut sur Railway) : le conteneur embarque Chromium (`Dockerfile` : `python:3.12-slim` + `apt-get install chromium`), le serveur le lance via puppeteer-core, ouvre `chatgpt.com` et y injecte le script client. **Tout est hébergé, rien à faire sur ta machine.**
+- **Pont console** (manuel) : un script JS collé dans la console d'un onglet Chromium ouvert sur `chatgpt.com` — utile en dev local ou si tu veux une IP résidentielle.
 
 ## Architecture
 
@@ -8,29 +11,44 @@ API **OpenAI-compatible** hébergée sur Railway qui pilote ChatGPT via un **pon
 zcode / client HTTP
       │  POST /v1/chat/completions (format OpenAI)
       ▼
-┌──────────────────────────┐
-│  serveur Railway (Node)  │   server.js  — API OpenAI + relais
-└──────────┬───────────────┘
-           │  long-polling HTTP (le client interroge /bridge/poll)
+┌────────────────────────────────────────────┐
+│ serveur Railway (Node)                     │
+│   server.js — API OpenAI + relais          │
+│   browser.js — lance le Chromium du        │
+│   conteneur (puppeteer-core)               │
+└──────────┬─────────────────────────────────┘
+           │  canal natif (fonctions exposées
+           │  dans la page, insensible à la CSP)
            ▼
-┌──────────────────────────┐
-│ script console ChatGPT   │   client.js  — tape le prompt dans le
-│ (onglet Chromium ouvert) │   composer ProseMirror, attend la réponse
-└──────────┬───────────────┘   stable, extrait les <tool_call>
-           ▼
-       chatgpt.com
+┌────────────────────────────────────────────┐
+│ Chromium hébergé — chatgpt.com             │
+│   client.js (injecté) : tape le prompt     │
+│   dans le composer ProseMirror, attend la  │
+│   réponse stable, extrait les <tool_call>  │
+└────────────────────────────────────────────┘
 ```
 
-Le pont utilise du **long-polling HTTP** (pas de WebSocket) : plus robuste face aux timeouts Railway, traverse tous les proxies, zéro dépendance npm.
+Le pont hébergé utilise un **canal natif** (`page.exposeFunction`) : pas de fetch HTTP dans la page, donc insensible à la CSP de chatgpt.com. Le pont console, lui, utilise le **long-polling HTTP** (`/bridge/poll` + `/bridge/answer`) : zéro WebSocket, traverse tous les proxies.
 
-## Déploiement Railway
+## Déploiement Railway (navigateur hébergé)
 
-1. Crée un projet Railway et déploie ce dossier (`railway init && railway up` ou via GitHub).
-2. Définis la variable d'environnement :
-   - `BRIDGE_TOKEN` : secret partagé (le script client devra le fournir). **Obligatoire en production.**
-3. Note l'URL publique : `https://<ton-app>.up.railway.app`.
+1. Crée un projet Railway et déploie ce dossier depuis GitHub (le [`Dockerfile`](Dockerfile) est détecté automatiquement : base `python:3.12-slim`, paquet `chromium`, Node.js 20).
+2. Définis les variables d'environnement :
+   - `BRIDGE_TOKEN` : secret partagé protégeant l'API et le pont. **Obligatoire en production.**
+   - `CHATGPT_SESSION_TOKEN` : cookie `__Secure-next-auth.session-token` (voir ci-dessous) pour que le Chromium hébergé démarre connecté à ChatGPT.
+3. **Volume `/data`** (recommandé) : Settings → Volumes → mount `/data`. Le profil Chromium y est stocké (`BROWSER_PROFILE_DIR=/data/supercode-profile`), la session survit aux redéploiements.
+4. Note l'URL publique : `https://<ton-app>.up.railway.app`.
 
-## Mise en route du pont
+### Récupérer le cookie de session ChatGPT
+
+Sur ton navigateur connecté à chatgpt.com : **F12 → Application → Cookies → `https://chatgpt.com`** → copie la valeur de `__Secure-next-auth.session-token` → colle-la dans la variable Railway `CHATGPT_SESSION_TOKEN`. (Le cookie expire au bout de quelques semaines : à renouveler si `/bridge/status` affiche `needsLogin: true`.)
+
+### Diagnostic à distance
+
+- `https://<app>.up.railway.app/bridge/status` : état du pont (`connected`, `hosted.running`, `hosted.needsLogin`, `hosted.lastError`…).
+- `https://<app>.up.railway.app/bridge/screen` : capture d'écran du Chromium hébergé (page de login, Cloudflare, captcha…).
+
+## Pont console (mode manuel)
 
 1. Ouvre `https://<ton-app>.up.railway.app/bridge` : clique **Demarrer le pont** — une page s'ouvre avec le script client prêt à copier.
 2. Ouvre `https://chatgpt.com` dans un onglet, connecte-toi.
@@ -41,6 +59,8 @@ Le pont utilise du **long-polling HTTP** (pas de WebSocket) : plus robuste face 
    var TOKEN = "<ton BRIDGE_TOKEN>";
    ```
 5. La console affiche `[SuperCode] Pont demarre vers ...` — le pont est actif tant que l'onglet reste ouvert.
+
+Pour forcer/désactiver le navigateur hébergé : `HOSTED_BROWSER=1` (obligatoire, logue une erreur si Chromium manque), `HOSTED_BROWSER=0` (off), `auto` par défaut (lance seulement si un binaire Chromium existe — donc off en dev local).
 
 ## Brancher zcode
 
@@ -60,9 +80,10 @@ Model    : supercode
 | `/v1/models` | GET | Liste des modèles |
 | `/bridge` | GET | Page d'aide + génération du script client |
 | `/bridge/client.js` | GET | Script client brut |
-| `/bridge/poll` | GET | Long-poll : le client y récupère le prochain prompt |
-| `/bridge/answer` | POST | Le client y poste la réponse ChatGPT |
-| `/bridge/status` | GET | État du pont |
+| `/bridge/poll` | GET | Long-poll : le client console y récupère le prochain prompt |
+| `/bridge/answer` | POST | Le client console y poste la réponse ChatGPT |
+| `/bridge/status` | GET | État du pont + navigateur hébergé |
+| `/bridge/screen` | GET | Capture d'écran du Chromium hébergé |
 | `/health` | GET | Health-check Railway |
 
 ## Fonctionnalités portées depuis `chatgpt_cmd_api.py`
@@ -80,9 +101,10 @@ Model    : supercode
 
 ```bash
 cd supercode-railway
-npm test          # valide la logique pure (buildPrompt, mapping, extraction) - 37 tests
-npm run e2e       # test bout-en-bout : démarre son propre serveur, simule le pont - 20 tests
-npm start         # démarre sur http://localhost:3000
+npm install        # installe puppeteer-core
+npm test           # valide la logique pure (buildPrompt, mapping, extraction) - 37 tests
+npm run e2e        # test bout-en-bout : démarre son propre serveur, simule le pont - 20 tests
+npm start          # démarre sur http://localhost:3000 (pont console, pas de Chromium local)
 ```
 
 Puis ouvre `http://localhost:3000/bridge` et suis les instructions.
@@ -90,6 +112,8 @@ Puis ouvre `http://localhost:3000/bridge` et suis les instructions.
 ## Limites connues
 
 - **Un seul pont actif** à la fois (une conversation ChatGPT pilotée).
-- L'onglet Chromium doit **rester ouvert** (la boucle meurt sinon ; elle redémarre automatiquement si l'onglet est réactivé).
-- Le mode veille de l'OS peut suspendre l'onglet : désactive la mise en veille ou garde l'onglet au premier plan.
-- Railway ferme les connexions inactives ~30s : le long-poll est réglé sur 25s pour rester sous cette limite.
+- **IP datacenter** : le Chromium hébergé sort avec l'IP Railway — ChatGPT/Cloudflare peut le détecter (captcha, blocage). Si c'est le cas, utilise le pont console (IP résidentielle) ou vérifie `/bridge/screen`.
+- `CHATGPT_SESSION_TOKEN` expire au bout de quelques semaines : le surveiller via `hosted.needsLogin` dans `/bridge/status`.
+- Sans volume `/data`, la session ChatGPT est perdue à chaque redéploiement du conteneur.
+- Railway ferme les connexions inactives ~30s : le long-poll console est réglé sur 25s pour rester sous cette limite.
+- Le mode veille de l'OS peut suspendre l'onglet du pont console : désactive la mise en veille ou garde l'onglet au premier plan.

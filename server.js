@@ -16,6 +16,7 @@
 const http = require("http");
 const crypto = require("crypto");
 const logic = require("./logic");
+const browser = require("./browser");
 
 const PORT = process.env.PORT || 3000;
 const BRIDGE_TOKEN = process.env.BRIDGE_TOKEN || "";
@@ -58,6 +59,12 @@ function enqueuePrompt(prompt) {
     waiter.res.end(JSON.stringify({ prompt }));
     return;
   }
+  const native = nativeWaiters.shift();
+  if (native) {
+    clearTimeout(native.timer);
+    native.resolve(prompt);
+    return;
+  }
   pollQueue.push(prompt);
 }
 
@@ -85,6 +92,36 @@ function resolveAnswer(payload) {
   clearTimeout(entry.timer);
   entry.resolve(payload);
   return true;
+}
+
+// --------------------------------------- Canal natif (navigateur heberge)
+// Le Chromium heberge (browser.js) ne passe pas par HTTP : puppeteer expose
+// des fonctions natives dans la page, insensibles a la CSP de chatgpt.com.
+// Meme file (pollQueue), waiters dedies - un seul pont actif a la fois.
+const nativeWaiters = []; // {resolve, timer}
+
+function takePromptNative(timeoutMs) {
+  lastBridgeSeen = Date.now(); // le pont heberge compte comme "connecte"
+  return new Promise((resolve) => {
+    if (pollQueue.length) {
+      resolve(pollQueue.shift());
+      return;
+    }
+    const waiter = {
+      resolve,
+      timer: setTimeout(() => {
+        const index = nativeWaiters.indexOf(waiter);
+        if (index >= 0) nativeWaiters.splice(index, 1);
+        resolve(null); // long-poll expire
+      }, Math.min(timeoutMs || 20000, 25000)),
+    };
+    nativeWaiters.push(waiter);
+  });
+}
+
+function submitAnswerNative(payload) {
+  lastBridgeSeen = Date.now();
+  return resolveAnswer(payload);
 }
 
 // ------------------------------------------------------------- HTTP utils
@@ -253,7 +290,7 @@ const server = http.createServer(async (req, res) => {
 
   // ---------------------------------------------------------- /health
   if (path === "/health") {
-    sendJson(res, { ok: true, bridge: bridgeConnected() });
+    sendJson(res, { ok: true, bridge: bridgeConnected(), hosted: browser.state });
     return;
   }
 
@@ -285,7 +322,22 @@ const server = http.createServer(async (req, res) => {
     sendJson(res, {
       connected: bridgeConnected(),
       lastSeen: lastBridgeSeen,
+      hosted: browser.state,
     });
+    return;
+  }
+
+  // ---------------------------------------- /bridge/screen (capture)
+  // Capture d'ecran du Chromium heberge : diagnostic a distance (page de
+  // login, Cloudflare, captcha...). Ouvre l'URL dans un navigateur.
+  if (path === "/bridge/screen" && req.method === "GET") {
+    const png = await browser.screenshot();
+    if (!png) {
+      sendJson(res, { error: "navigateur heberge inactif" }, 503);
+      return;
+    }
+    res.writeHead(200, { "Content-Type": "image/png" });
+    res.end(png);
     return;
   }
 
@@ -687,8 +739,28 @@ server.listen(PORT, () => {
   if (!BRIDGE_TOKEN) {
     log("server", "ATTENTION : BRIDGE_TOKEN non defini - pont ouvert a tous.");
   }
+  // Navigateur heberge : lance le Chromium du conteneur et ouvre ChatGPT.
+  // HOSTED_BROWSER=auto (defaut) : ignore silencieusement si aucun binaire
+  // Chromium (dev locale) ; =1 : obligatoire (Dockerfile) ; =0 : desactive.
+  browser
+    .start({
+      port: PORT,
+      token: BRIDGE_TOKEN,
+      takePrompt: takePromptNative,
+      submitAnswer: submitAnswerNative,
+    })
+    .then((running) => {
+      if (running) {
+        log("server", "Pont heberge actif : Chromium + ChatGPT dans le conteneur.");
+      }
+    })
+    .catch((error) => {
+      log("server", "Navigateur heberge : " + (error.message || error));
+    });
 });
 
 process.on("SIGTERM", () => {
-  server.close(() => process.exit(0));
+  browser.stop().finally(() => {
+    server.close(() => process.exit(0));
+  });
 });

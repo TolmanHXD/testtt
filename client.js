@@ -1,17 +1,27 @@
 // ===========================================================================
-// SuperCode Bridge - script client (A COLLER DANS LA CONSOLE DE CHATGPT.COM)
+// SuperCode Bridge - script client
 // ===========================================================================
-// 1. Ouvre https://chatgpt.com dans un onglet Chromium et connecte-toi.
-// 2. F12 -> onglet Console -> colle TOUT ce script -> Entree.
-// 3. Le script boucle : il recupere les prompts du serveur Railway, les tape
-//    dans la zone de saisie de ChatGPT, attend la reponse stable, extrait
-//    les <tool_call> et renvoie tout au serveur.
+// Deux modes d'utilisation :
 //
-// Le script survit a la navigation (il se re-injecte via history/SPA) tant
-// que l'onglet reste ouvert. NE FERME PAS L'ONGLET.
+// 1. NAVIGATEUR HEBERGE (Railway, automatique) : le serveur lance le
+//    Chromium du conteneur (browser.js), ouvre chatgpt.com et injecte ce
+//    script via puppeteer. Rien a faire, le pont demarre tout seul.
+//
+// 2. PONT CONSOLE (manuel) :
+//    1. Ouvre https://chatgpt.com dans un onglet Chromium et connecte-toi.
+//    2. F12 -> onglet Console -> colle TOUT ce script -> Entree.
+//
+// Le script boucle : il recupere les prompts du serveur, les tape dans la
+// zone de saisie de ChatGPT, attend la reponse stable, extrait les
+// <tool_call> et renvoie tout au serveur.
 // ===========================================================================
 (function () {
   "use strict";
+
+  // Garde anti double-injection : le navigateur heberge re-injecte ce
+  // script apres chaque navigation ; une seule boucle doit tourner.
+  if (window.__SUPERCODE_BRIDGE_ACTIVE__) return;
+  window.__SUPERCODE_BRIDGE_ACTIVE__ = true;
 
   // ------------------------------ Configuration ---------------------------
   // ADAPTE cette URL : celle de ton app Railway (https://xxx.up.railway.app)
@@ -309,7 +319,10 @@
   }
 
   // ------------------------------ Boucle principale -----------------------
+  // Canal natif (navigateur heberge) : fonctions exposees par puppeteer,
+  // insensibles a la CSP de chatgpt.com. Sinon fetch HTTP (pont console).
   async function pollOnce() {
+    if (window.__supercodePoll) return window.__supercodePoll();
     var url = SERVER + "/bridge/poll" + (TOKEN ? "?token=" + encodeURIComponent(TOKEN) : "");
     var response = await fetch(url, { method: "GET" });
     if (!response.ok) throw new Error("poll HTTP " + response.status);
@@ -317,6 +330,7 @@
   }
 
   async function postAnswer(payload) {
+    if (window.__supercodeAnswer) return window.__supercodeAnswer(payload);
     var url = SERVER + "/bridge/answer" + (TOKEN ? "?token=" + encodeURIComponent(TOKEN) : "");
     var response = await fetch(url, {
       method: "POST",
